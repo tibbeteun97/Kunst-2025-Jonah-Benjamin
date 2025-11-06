@@ -1,0 +1,233 @@
+import React, { useRef, useState, useMemo, useEffect } from "react";
+import { createRoot } from "react-dom/client";
+import { Canvas, useFrame } from "@react-three/fiber";
+import { OrbitControls } from "@react-three/drei";
+import * as THREE from "three";
+
+export default function App() {
+  const [heights, setHeights] = useState(null);
+  const [fileName, setFileName] = useState("");
+  const [loading, setLoading] = useState(false);
+  const gridSize = 10;
+
+  async function handleFile(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setFileName(file.name);
+    setLoading(true);
+    try {
+      const arrayBuffer = await file.arrayBuffer();
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const audioCtx = new AudioCtx();
+      const decoded = await new Promise((resolve, reject) => {
+        audioCtx.decodeAudioData(arrayBuffer, resolve, reject);
+      });
+      const samples = mergeChannels(decoded);
+      const hs = computeGridHeights(samples, gridSize);
+      setHeights(hs);
+    } catch (err) {
+      console.error(err);
+      alert("Kon het audiobestand niet inlezen. Gebruik .wav of .mp3");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function mergeChannels(decoded) {
+    const nch = decoded.numberOfChannels || 1;
+    const len = decoded.length;
+    if (nch === 1) return decoded.getChannelData(0).slice();
+    const out = new Float32Array(len);
+    for (let c = 0; c < nch; c++) {
+      const ch = decoded.getChannelData(c);
+      for (let i = 0; i < len; i++) out[i] += ch[i] / nch;
+    }
+    return out;
+  }
+
+  function computeGridHeights(samples, grid) {
+    const cells = grid * grid;
+    const step = Math.max(1, Math.floor(samples.length / cells));
+    const raw = new Array(cells).fill(0);
+    for (let i = 0; i < cells; i++) {
+      const start = i * step;
+      let energy = 0;
+      let count = 0;
+      for (let j = 0; j < step && start + j < samples.length; j++) {
+        const v = samples[start + j];
+        energy += v * v;
+        count++;
+      }
+      energy = Math.sqrt(energy / Math.max(1, count));
+      raw[i] = energy;
+    }
+
+    const min = Math.min(...raw);
+    const max = Math.max(...raw);
+    const range = Math.max(1e-9, max - min);
+    const norm = raw.map((v) => (v - min) / range);
+
+    const smoothed = norm.slice();
+    const radius = 1;
+    for (let y = 0; y < grid; y++) {
+      for (let x = 0; x < grid; x++) {
+        let acc = 0;
+        let w = 0;
+        for (let oy = -radius; oy <= radius; oy++) {
+          for (let ox = -radius; ox <= radius; ox++) {
+            const nx = x + ox;
+            const ny = y + oy;
+            if (nx < 0 || ny < 0 || nx >= grid || ny >= grid) continue;
+            const d = Math.sqrt(ox * ox + oy * oy) + 1;
+            acc += norm[ny * grid + nx] / d;
+            w += 1 / d;
+          }
+        }
+        smoothed[y * grid + x] = acc / w;
+      }
+    }
+
+    return smoothed.map((v) => v * 8 + 1);
+  }
+
+  function reset() {
+    setHeights(null);
+    setFileName("");
+  }
+
+  return (
+    <div style={{ height: "100vh", width: "100vw", background: "black", color: "#fff" }}>
+      {!heights && (
+        <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", zIndex: 5 }}>
+          <div style={{ textAlign: "center" }}>
+            <h2>Upload een audio bestand (.wav / .mp3)</h2>
+            <input type="file" accept="audio/*,.wav,.mp3" onChange={handleFile} />
+            <div style={{ marginTop: 10, opacity: 0.8 }}>{loading ? "Analyseren..." : "Een bestand van maximaal enkele MB werkt het best"}</div>
+          </div>
+        </div>
+      )}
+
+      {heights && (
+        <>
+          <Canvas camera={{ position: [18, 16, 18], fov: 50 }} style={{ height: "100vh", width: "100vw" }} shadows>
+            <color attach="background" args={["white"]} />
+            <ambientLight intensity={0.6} />
+            <directionalLight position={[10, 20, 10]} intensity={1.2} />
+            <OrbitControls target={[0, 2, 0]} />
+            <GridBlocks gridSize={gridSize} heights={heights} />
+          </Canvas>
+
+          <div style={{ position: "absolute", top: 20, left: 20, color: "white", zIndex: 10 }}>
+            <div>{fileName}</div>
+            <button onClick={reset} style={{ marginTop: 10, padding: "6px 10px", background: "#333", color: "white", border: "none", borderRadius: 4, cursor: "pointer" }}>
+              Nieuw bestand
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function GridBlocks({ gridSize, heights }) {
+  const ref = useRef();
+  const outlineRef = useRef();
+  const tmp = useMemo(() => new THREE.Object3D(), []);
+  const count = gridSize * gridSize;
+  const target = useMemo(() => Float32Array.from(heights), [heights]);
+  const current = useRef(new Float32Array(target.length));
+
+  useEffect(() => {
+    current.current = new Float32Array(target.length);
+  }, [target]);
+
+  // prepare instance matrices and instanceColor attribute
+  useEffect(() => {
+    if (!ref.current) return;
+    const colorArray = new Float32Array(count * 3);
+    ref.current.geometry.setAttribute("instanceColor", new THREE.InstancedBufferAttribute(colorArray, 3));
+
+    for (let i = 0; i < count; i++) {
+      const x = (i % gridSize) - (gridSize - 1) / 2;
+      const z = Math.floor(i / gridSize) - (gridSize - 1) / 2;
+      tmp.position.set(x * 1.5, 0, z * 1.5);
+      tmp.updateMatrix();
+      ref.current.setMatrixAt(i, tmp.matrix);
+      // also set outline matrix
+      if (outlineRef.current) {
+        tmp.scale.set(1.02, 1.02, 1.02);
+        tmp.updateMatrix();
+        outlineRef.current.setMatrixAt(i, tmp.matrix);
+      }
+    }
+    ref.current.instanceMatrix.needsUpdate = true;
+    if (outlineRef.current) outlineRef.current.instanceMatrix.needsUpdate = true;
+  }, [gridSize, count, tmp]);
+
+  useFrame((state, delta) => {
+    if (!ref.current) return;
+    const colorAttr = ref.current.geometry.getAttribute("instanceColor");
+    for (let i = 0; i < count; i++) {
+      const t = target[i];
+      const cur = current.current[i];
+      const next = cur + (t - cur) * Math.min(1, delta * 4);
+      current.current[i] = next;
+
+      const x = (i % gridSize) - (gridSize - 1) / 2;
+      const z = Math.floor(i / gridSize) - (gridSize - 1) / 2;
+      tmp.position.set(x * 1.5, next * 0.5, z * 1.5);
+      tmp.scale.set(1, Math.max(0.3, next), 1);
+      tmp.updateMatrix();
+      ref.current.setMatrixAt(i, tmp.matrix);
+
+      // set outline slightly larger
+      if (outlineRef.current) {
+        tmp.scale.set(1.04, Math.max(0.32, next * 1.02), 1.04);
+        tmp.updateMatrix();
+        outlineRef.current.setMatrixAt(i, tmp.matrix);
+      }
+
+      const hRatio = Math.min(1, next / 9);
+      let r = 0,
+        g = 1,
+        b = 0;
+      if (hRatio < 0.5) {
+        // from green (0,1,0) to yellow (1,1,0)
+        const tcol = hRatio * 2;
+        r = tcol;
+        g = 1;
+        b = 0;
+      } else {
+        // from yellow to red
+        const tcol = (hRatio - 0.5) * 2;
+        r = 1;
+        g = 1 - tcol;
+        b = 0;
+      }
+
+      colorAttr.setXYZ(i, r, g, b);
+    }
+    ref.current.instanceMatrix.needsUpdate = true;
+    if (outlineRef.current) outlineRef.current.instanceMatrix.needsUpdate = true;
+    if (colorAttr) colorAttr.needsUpdate = true;
+  });
+
+  return (
+    <group>
+      <instancedMesh ref={ref} args={[null, null, count]} castShadow receiveShadow>
+        <boxGeometry args={[1, 1, 1]} />
+        <meshStandardMaterial vertexColors={true} toneMapped={false} metalness={0.3} roughness={0.6} emissiveIntensity={0.15} />
+      </instancedMesh>
+
+      <instancedMesh ref={outlineRef} args={[null, null, count]}>
+        <boxGeometry args={[1, 1, 1]} />
+        <meshBasicMaterial color="black" side={THREE.BackSide} />
+      </instancedMesh>
+    </group>
+  );
+}
+
+const root = document.getElementById("root");
+if (root) {
+  createRoot(root).render(<App />);
+}
